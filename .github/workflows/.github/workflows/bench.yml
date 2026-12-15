@@ -1,0 +1,71 @@
+name: bench
+on:
+  workflow_dispatch:
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: machine info
+        run: |
+          echo "CPU_CORES=$(nproc)"
+          grep -m1 'model name' /proc/cpuinfo || true
+          echo "RAM_MB=$(free -m | awk '/Mem:/{print $2}')"
+          df -h / | tail -1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: install puppeteer
+        run: |
+          npm init -y > /dev/null
+          npm i puppeteer@23 --no-audit --no-fund 2>&1 | tail -3
+      - name: write benchmark
+        run: |
+          cat > bench.js <<'JS'
+          const puppeteer = require('puppeteer');
+          const fs = require('fs');
+          const path = require('path');
+          const OUT = '/tmp/frames';
+          const TOTAL = parseInt(process.env.TOTAL || '300', 10);
+          const W = 1280, H = 720;
+          fs.mkdirSync(OUT, { recursive: true });
+          const fname = (i) => path.join(OUT, 'f' + String(i).padStart(5, '0') + '.png');
+          (async () => {
+            const tLaunch0 = Date.now();
+            const browser = await puppeteer.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] });
+            console.log('browser_launch_ms=' + (Date.now() - tLaunch0));
+            const page = await browser.newPage();
+            await page.setViewport({ width: W, height: H, deviceScaleFactor: 1 });
+            await page.setContent('<html><body style="margin:0;background:#111"><canvas id="c" width="' + W + '" height="' + H + '"></canvas><script>' +
+              'const c=document.getElementById("c"),x=c.getContext("2d");' +
+              'window.draw=function(i){x.fillStyle="#101820";x.fillRect(0,0,' + W + ',' + H + ');' +
+              'for(let k=0;k<60;k++){x.fillStyle="hsl("+((i*2+k*5)%360)+",80%,55%)";x.beginPath();x.arc((k*37+i*3)%' + W + ',(k*53+i*7)%' + H + ',18,0,Math.PI*2);x.fill();}' +
+              'x.fillStyle="#fff";x.font="48px sans-serif";x.fillText("frame "+i,40,80);};' +
+              '</script></body></html>');
+            let start = 0;
+            while (fs.existsSync(fname(start))) start++;
+            console.log('RESUME_FROM_FRAME=' + start + ' (existing frames on disk: ' + start + ')');
+            const t1 = Date.now();
+            for (let i = start; i < TOTAL; i++) {
+              await page.evaluate((n) => window.draw(n), i);
+              const buf = await page.screenshot({ type: 'png' });
+              fs.writeFileSync(fname(i), buf);
+              if ((i - start) % 50 === 0) console.log('frame ' + i + ' elapsed_ms ' + (Date.now() - t1));
+            }
+            const secs = (Date.now() - t1) / 1000;
+            const n = TOTAL - start;
+            const fps = n / secs;
+            console.log('RENDERED ' + n + ' frames in ' + secs.toFixed(2) + 's => ' + fps.toFixed(3) + ' fps (' + (1000 / fps).toFixed(1) + ' ms/frame)');
+            console.log('PROJECTED_14700_FRAMES_HOURS=' + (14700 / fps / 3600).toFixed(2));
+            await browser.close();
+          })().catch(e => { console.error('ERR', e); process.exit(1); });
+          JS
+      - name: kill mid run
+        run: |
+          timeout 12s node bench.js || echo KILLED_MID_RUN
+          echo "frames_on_disk=$(ls /tmp/frames | wc -l)"
+      - name: resume run
+        run: |
+          node bench.js
+          echo "frames_on_disk=$(ls /tmp/frames | wc -l)"
+          du -sh /tmp/frames
